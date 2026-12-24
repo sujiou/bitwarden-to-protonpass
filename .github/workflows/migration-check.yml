@@ -1,0 +1,23 @@
+name: Migration checks
+on: [push, pull_request]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse and smoke test
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/bitwarden-to-protonpass.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Out-String | Write-Host; throw 'Parser errors' }
+          '{"encrypted":false,"folders":[],"items":[{"type":1,"name":"Synthetic","login":{"username":"test@example.invalid","password":"fake","uris":[]},"passwordHistory":[{"password":"old-fake","lastUsedDate":"2025-01-01T00:00:00Z"}]}]}' | Set-Content fixture.json
+          pwsh -NoProfile -File ./bitwarden-to-protonpass.ps1 -InputPath fixture.json -DryRun
+          if ($LASTEXITCODE -ne 0) { throw 'Dry run failed' }
+          pwsh -NoProfile -File ./bitwarden-to-protonpass.ps1 -InputPath fixture.json -OutputPath fixture.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Conversion failed' }
+          Expand-Archive fixture.zip output
+          $data = Get-Content 'output/Proton Pass/data.json' -Raw | ConvertFrom-Json
+          $item = @($data.vaults.PSObject.Properties.Value)[0].items[0]
+          if ($item.data.content.password -ne 'fake' -or @($item.data.extraFields | Where-Object { $_.type -eq 'hidden' -and $_.data.content -eq 'old-fake' }).Count -ne 1) { throw 'Field mismatch' }
