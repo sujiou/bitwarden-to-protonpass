@@ -1,0 +1,36 @@
+name: URL regression
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare original and extended converter
+        shell: pwsh
+        run: |
+          git show origin/main:bitwarden-to-protonpass.ps1 | Set-Content original.ps1
+          $fixture = @{encrypted=$false;folders=@();items=@(
+            @{type=1;name='Multiple URLs';login=@{username='test@example.invalid';password='fake';uris=@(@{uri='https://example.com';match=0},@{uri='https://example.org/login';match=2},@{uri='androidapp://com.example.test';match=$null})}},
+            @{type=1;name='Single URL';login=@{username='test';password='fake';uris=@(@{uri='https://example.net';match=$null})}}
+          )}
+          $fixture | ConvertTo-Json -Depth 10 | Set-Content fixture.json
+          pwsh -NoProfile -File ./original.ps1 -InputPath fixture.json -OutputPath original.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Original failed' }
+          pwsh -NoProfile -File ./bitwarden-to-protonpass.ps1 -InputPath fixture.json -OutputPath extended.zip -ExperimentalAndroid
+          if ($LASTEXITCODE -ne 0) { throw 'Extended failed' }
+          foreach ($variant in @('original','extended')) {
+            Expand-Archive "$variant.zip" $variant
+            $data = Get-Content "$variant/Proton Pass/data.json" -Raw | ConvertFrom-Json
+            $items = @($data.vaults.PSObject.Properties.Value)[0].items
+            foreach ($item in $items) {
+              $c = $item.data.content
+              Write-Host "$variant : $($item.data.metadata.name)"
+              $c | Select-Object urls,autofillUrls | ConvertTo-Json -Depth 10
+              $expected = if ($item.data.metadata.name -eq 'Multiple URLs') { @('https://example.com','https://example.org/login') } else { @('https://example.net') }
+              if (($c.urls -join ',') -ne ($expected -join ',')) { throw "$variant URL mismatch" }
+              if (($c.autofillUrls.url -join ',') -ne ($expected -join ',')) { throw "$variant autofill URL mismatch" }
+            }
+            if ($items.Count -ne 2) { throw 'Item count mismatch' }
+          }
