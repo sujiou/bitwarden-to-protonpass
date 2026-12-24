@@ -23,8 +23,7 @@ param(
   [switch]$PasskeysOnly,
   [switch]$Force,
   [switch]$DryRun,
-  [switch]$SkipPasswordHistory,
-  [switch]$ExperimentalAndroid
+  [switch]$SkipPasswordHistory
 )
 
 # Version 1 still catches undefined variables; missing JSON properties read as $null.
@@ -260,7 +259,6 @@ $typeNames = @{ '1' = 'login'; '2' = 'note'; '3' = 'card'; '4' = 'identity'; '5'
 foreach ($bi in @($bw.items)) {
   $name = "item #$($items.Count + $stats.itemErrors + 1)"
   $extra = Convert-Fields (Get-Prop $bi 'fields')
-  $apps = @()
   try {
   if (Get-Prop $bi 'deletedDate') {
     $stats.skippedDeleted++
@@ -293,9 +291,6 @@ foreach ($bi in @($bw.items)) {
       $url = Convert-Url $u.uri
       if ($url) { if ($urls -notcontains $url) { $urls += $url } }
       elseif ($u.uri) {
-        if ($ExperimentalAndroid -and $u.uri -match '^androidapp://([a-zA-Z0-9_.]+)$') {
-          $apps += @{ packageName = $Matches[1] }
-        }
         $extra += New-Extra 'Original non-web URI' $u.uri
         $stats.droppedUrls++
         Add-ConversionWarning $name 'non-web URI retained as metadata; native autofill not guaranteed'
@@ -374,7 +369,10 @@ foreach ($bi in @($bw.items)) {
   }
   if (-not $SkipPasswordHistory) {
     foreach ($h in @(Get-Prop $bi 'passwordHistory' | Where-Object { $_ })) {
-      $extra += New-Extra ("Previous password - " + [string]$h.lastUsedDate) ([string]$h.password) 'hidden'
+      $historyDate = [string]$h.lastUsedDate
+      if ($h.lastUsedDate -is [datetime]) { $historyDate = $h.lastUsedDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+      elseif ($historyDate -match '^\d{4}-\d{2}-\d{2}') { $historyDate = $historyDate.Substring(0,10) }
+      $extra += New-Extra ("Previous password - " + $historyDate) ([string]$h.password) 'hidden'
       $stats.history++
     }
   }
@@ -393,7 +391,7 @@ foreach ($bi in @($bw.items)) {
         itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
       }
       extraFields      = $extra
-      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = $apps } }
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = @() } }
       type             = $type
       content          = $content
     }
