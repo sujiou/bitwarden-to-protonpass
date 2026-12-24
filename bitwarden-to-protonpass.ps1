@@ -331,7 +331,34 @@ foreach ($bi in @($bw.items)) {
     $type = 'creditCard'
     $c = $bi.card
     $expiry = ''
-    if ($c.expYear -match '^\d{4}
+    if ($c.expYear -match '^\d{4}$' -and $c.expMonth -match '^\d{1,2}$' -and [int]$c.expMonth -in 1..12) {
+      $expiry = '{0}-{1:00}' -f $c.expYear,[int]$c.expMonth
+    } elseif ($c.expYear -or $c.expMonth) {
+      $extra += New-Extra 'Original expiration' ("{0}/{1}" -f $c.expMonth,$c.expYear)
+    }
+    $content = [ordered]@{cardholderName=[string]$c.cardholderName;cardType=0;number=[string]$c.number;verificationNumber=[string]$c.code;expirationDate=$expiry;pin=''}
+    if ($c.brand) { $extra += New-Extra 'Original card brand' $c.brand }
+    $stats.cards++
+  } elseif ($bi.type -eq 4 -and -not $PasskeysOnly) {
+    $type = 'identity'
+    $i = $bi.identity
+    $content = [ordered]@{}
+    foreach ($k in ('fullName email phoneNumber firstName middleName lastName birthdate gender organization streetAddress zipOrPostalCode city stateOrProvince countryOrRegion floor county socialSecurityNumber passportNumber licenseNumber website xHandle secondPhoneNumber linkedin reddit facebook yahoo instagram company jobTitle personalWebsite workPhoneNumber workEmail' -split ' ')) { $content[$k] = '' }
+    foreach ($k in ('extraPersonalDetails extraAddressDetails extraContactDetails extraWorkDetails extraSections' -split ' ')) { $content[$k] = @() }
+    $map = @{email='email';phone='phoneNumber';firstName='firstName';middleName='middleName';lastName='lastName';postalCode='zipOrPostalCode';city='city';state='stateOrProvince';country='countryOrRegion';ssn='socialSecurityNumber';passportNumber='passportNumber';licenseNumber='licenseNumber';company='company'}
+    foreach ($k in $map.Keys) { $content[$map[$k]] = [string](Get-Prop $i $k) }
+    $content.fullName = (@($i.firstName,$i.middleName,$i.lastName) | Where-Object { $_ }) -join ' '
+    $content.streetAddress = (@($i.address1,$i.address2,$i.address3) | Where-Object { $_ }) -join "`n"
+    foreach ($k in @('title','username')) { if (Get-Prop $i $k) { $extra += New-Extra "Original identity $k" (Get-Prop $i $k) } }
+    $stats.identities++
+  } elseif ($bi.type -eq 5 -and -not $PasskeysOnly) {
+    $type = 'sshKey'
+    $k = $bi.sshKey
+    $content = [ordered]@{privateKey=[string]$k.privateKey;publicKey=[string]$k.publicKey;sections=@()}
+    if ($k.keyFingerprint) { $extra += New-Extra 'Original fingerprint' $k.keyFingerprint }
+    $stats.sshKeys++
+  } else {
+    if (-not $PasskeysOnly) {
       $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
       $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
       Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
