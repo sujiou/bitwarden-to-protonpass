@@ -18,13 +18,15 @@ jobs:
           $fixture | ConvertTo-Json -Depth 10 | Set-Content fixture.json
           pwsh -NoProfile -File ./original.ps1 -InputPath fixture.json -OutputPath original.zip
           if ($LASTEXITCODE -ne 0) { throw 'Original failed' }
-          pwsh -NoProfile -File ./bitwarden-to-protonpass.ps1 -InputPath fixture.json -OutputPath extended.zip -ExperimentalAndroid
+          pwsh -NoProfile -File ./bitwarden-to-protonpass.ps1 -InputPath fixture.json -OutputPath extended.zip
           if ($LASTEXITCODE -ne 0) { throw 'Extended failed' }
           foreach ($variant in @('original','extended')) {
             Expand-Archive "$variant.zip" $variant
             $data = Get-Content "$variant/Proton Pass/data.json" -Raw | ConvertFrom-Json
             $items = @($data.vaults.PSObject.Properties.Value)[0].items
             foreach ($item in $items) {
+              if ($variant -eq 'extended' -and @($item.data.platformSpecific.android.allowedApps).Count -ne 0) { throw 'Unexpected native Android mapping' }
+              if ($variant -eq 'extended' -and $item.data.metadata.name -eq 'Multiple URLs' -and @($item.data.extraFields | Where-Object { $_.data.content -eq 'androidapp://com.example.test' }).Count -ne 1) { throw 'Android metadata missing' }
               $c = $item.data.content
               Write-Host "$variant : $($item.data.metadata.name)"
               $c | Select-Object urls,autofillUrls | ConvertTo-Json -Depth 10
