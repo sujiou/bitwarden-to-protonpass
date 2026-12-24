@@ -20,4 +20,4 @@ jobs:
           Expand-Archive fixture.zip output
           $data = Get-Content 'output/Proton Pass/data.json' -Raw | ConvertFrom-Json
           $item = @($data.vaults.PSObject.Properties.Value)[0].items[0]
-          if ($item.data.content.password -ne 'fake' -or @($item.data.extraFields | Where-Object { $_.type -eq 'hidden' -and $_.data.content -eq 'old-fake' }).Count -ne 1) { throw 'Field mismatch' }
+          if ($item.data.content.password -ne 'fake' -or @($item.data.extraFields | Where-Object { $_.fieldName -eq 'Previous password - 2025-01-01' -and $_.type -eq 'hidden' -and $_.data.content -eq 'old-fake' }).Count -ne 1) { throw 'Field mismatch' }
