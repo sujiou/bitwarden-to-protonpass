@@ -293,7 +293,16 @@ foreach ($bi in @($bw.items)) {
       $url = Convert-Url $u.uri
       if ($url) { if ($urls -notcontains $url) { $urls += $url } }
       elseif ($u.uri) {
-        if ($ExperimentalAndroid -and $u.uri -match '^androidapp://([a-zA-Z0-9_.]+)
+        if ($ExperimentalAndroid -and $u.uri -match '^androidapp://([a-zA-Z0-9_.]+)$') {
+          $apps += @{ packageName = $Matches[1] }
+        }
+        $extra += New-Extra 'Original non-web URI' $u.uri
+        $stats.droppedUrls++
+        Add-ConversionWarning $name 'non-web URI retained as metadata; native autofill not guaranteed'
+      }
+      if ($null -ne (Get-Prop $u 'match')) {
+        $extra += New-Extra 'Original URI match rule' ("{0}: {1}" -f $u.uri,$u.match)
+      }
     }
     $username = [string](Get-Prop $login 'username')
     $isEmail = $username -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
