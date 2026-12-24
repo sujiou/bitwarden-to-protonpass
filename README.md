@@ -41,19 +41,20 @@ The script creates `bitwarden_export.protonpass.zip` next to the input file.
 | `-OutputPath <path>` | Sets the output ZIP name. |
 | `-VaultName <name>` | Name of the vault created in Proton Pass (default `Bitwarden`). |
 | `-PasskeysOnly` | Converts only the logins that have a passkey. Those logins may end up duplicated if you also import everything else with Proton's built-in Bitwarden importer. |
+| `-DryRun` | Reports conversion results without writing a ZIP. |
+| `-SkipPasswordHistory` | Omits historical passwords (retained as hidden fields by default). |
 | `-Force` | Overwrites the output ZIP if it already exists. |
 
 ### 3. Read the warnings
 
-The script prints a warning for **every item it cannot carry over as-is**, with the item's name. It ends with a recap:
+The script prints a warning for **every item it cannot carry over as-is**, with an item reference. It ends with a recap:
 
 ```
 Logins: 120  Notes: 4  Passkeys converted: 11  Passkeys failed: 0
 
-=== SUMMARY: 3 warning(s) ===
-  - [Example] raw TOTP secret converted with default settings (SHA1, 6 digits, 30 s): check that the codes match.
-  - [Bank] card not converted: import it another way (Proton's built-in Bitwarden importer or by hand).
-  - [Hosting] non-web URL dropped: ftp://ftp.example.net
+=== SUMMARY: 2 warning(s) ===
+  - [item #1] raw TOTP secret converted with default settings (SHA1, 6 digits, 30 s): check that the codes match.
+  - [item #2] non-web URI retained as metadata; native autofill not guaranteed
 ```
 
 If a passkey or an item fails, the recap shows it **in red** and the script exits with code `2`.
@@ -81,7 +82,13 @@ Items land in a new vault.
 | Custom fields: text / hidden / boolean | Extra fields: text / hidden |
 | Secure notes | Notes |
 
-**Not converted (with a warning):** cards, identities and SSH keys (import them with Proton's built-in Bitwarden importer or by hand), non-web URLs (`androidapp://`, `ftp://`…), linked fields, trashed items, attachments, password history.
+| Credit cards | Native credit card; original brand retained as metadata |
+| Identities | Native identity |
+| SSH keys | Native SSH key |
+| Password history | Hidden fields with ISO dates when available |
+| Linked fields, folder names, URI matching rules and non-web URIs | Metadata only |
+
+**Not converted:** trashed items and attachments. Native Android app associations are deliberately disabled because experimental mapping caused complete login items to be skipped. Reassociate apps using Proton autofill. Card brand enum mapping is unverified.
 
 Everything goes into a single vault: Bitwarden folders are not recreated.
 
@@ -92,6 +99,8 @@ Everything goes into a single vault: Bitwarden folders are not recreated.
 
 ## Test status
 
+The extended converter passed synthetic URL regression and a six-item Proton import with native Android mapping disabled. Detailed card, identity, SSH and real passkey functionality still require verification. The following results refer to the original upstream converter.
+
 | Check | Result |
 |---|---|
 | Passkey encoding compared with a real Proton Pass export | Byte-for-byte identical |
@@ -100,7 +109,7 @@ Everything goes into a single vault: Bitwarden folders are not recreated.
 | Real sign-in with imported Bitwarden passkeys (GUID credential IDs) | Yes |
 | Real sign-in with a passkey marked non-discoverable in Bitwarden | Yes |
 
-If you run into a problem, open an *issue* and paste the warning messages. They contain no secrets, but **never attach your export**.
+If you run into a problem, open an *issue* and paste the warning messages. Review and redact warnings before sharing; **never attach your export**.
 
 ## How it works
 
