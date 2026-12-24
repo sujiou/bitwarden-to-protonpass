@@ -9,8 +9,8 @@
   pwsh -File .\bitwarden-to-protonpass.ps1 -InputPath .\bitwarden_export.json -PasskeysOnly
 
 .NOTES
-  Converts login items (with passkeys, TOTP, URLs, custom fields) and secure
-  notes. Other item types are skipped and counted in the summary. Everything
+  Converts logins, notes, cards, identities and SSH keys. Historical passwords
+  are retained as hidden fields unless -SkipPasswordHistory is used. Everything
   runs offline; the plaintext data.json is built in memory and written only
   inside the output ZIP.
 #>
@@ -259,7 +259,7 @@ $typeNames = @{ '1' = 'login'; '2' = 'note'; '3' = 'card'; '4' = 'identity'; '5'
 
 foreach ($bi in @($bw.items)) {
   $name = "item #$($items.Count + $stats.itemErrors + 1)"
-  $extra = @(Convert-Fields (Get-Prop $bi 'fields'))
+  $extra = Convert-Fields (Get-Prop $bi 'fields')
   $apps = @()
   try {
   if (Get-Prop $bi 'deletedDate') {
@@ -342,7 +342,7 @@ foreach ($bi in @($bw.items)) {
       $stats.history++
     }
   }
-  $folder = @($bw.folders | Where-Object { $_.id -eq $bi.folderId -and $_.id })
+  $folder = @((Get-Prop $bw 'folders') | Where-Object { $_ -and (Get-Prop $_ 'id') -and (Get-Prop $_ 'id') -eq (Get-Prop $bi 'folderId') })
   if ($folder.Count -eq 1) { $extra += New-Extra 'Original Bitwarden folder' $folder[0].name }
   if (@(Get-Prop $bi 'attachments' | Where-Object { $_ }).Count) { Add-ConversionWarning $name 'attachments not included; migrate separately' }
 
@@ -430,6 +430,7 @@ if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
         }
         $extra += New-Extra 'Original non-web URI' $u.uri
         $stats.droppedUrls++
+        Add-ConversionWarning $name "non-web URI retained as metadata; native autofill not guaranteed"
       }
       if ($null -ne $u.match) { $extra += New-Extra 'Original URI match rule' ("{0}: {1}" -f $u.uri,$u.match) }
     }
