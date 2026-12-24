@@ -21,7 +21,10 @@ param(
   [string]$VaultName = 'Bitwarden',
   # Only convert login items that carry at least one passkey.
   [switch]$PasskeysOnly,
-  [switch]$Force
+  [switch]$Force,
+  [switch]$DryRun,
+  [switch]$SkipPasswordHistory,
+  [switch]$ExperimentalAndroid
 )
 
 # Version 1 still catches undefined variables; missing JSON properties read as $null.
@@ -217,6 +220,9 @@ function Convert-Fields($Fields) {
   , $out
 }
 
+function New-Extra([string]$Name,[string]$Value,[string]$Type='text') {
+  [ordered]@{ fieldName=$Name; type=$Type; data=@{content=$Value} }
+}
 function Get-Prop($Object, [string]$Name) {
   if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name } else { $null }
 }
@@ -236,9 +242,9 @@ if ($MyInvocation.InvocationName -eq '.') { return }  # dot-sourced: expose func
 $InputPath = (Resolve-Path -LiteralPath $InputPath).Path
 if (-not $OutputPath) { $OutputPath = [IO.Path]::ChangeExtension($InputPath, '.protonpass.zip') }
 $OutputPath = [IO.Path]::GetFullPath($OutputPath)
-if (Test-Path -LiteralPath $OutputPath) {
+if (-not $DryRun -and (Test-Path -LiteralPath $OutputPath)) {
   if (-not $Force) { throw "$OutputPath already exists (use -Force to overwrite)" }
-  Remove-Item -LiteralPath $OutputPath
+  # Existing output is replaced only after successful conversion.
 }
 
 $bw = Get-Content -Raw -LiteralPath $InputPath -Encoding utf8 | ConvertFrom-Json
@@ -247,12 +253,14 @@ if ((Get-Prop $bw 'encrypted') -eq $true) { throw 'This Bitwarden export is encr
 $shareId = New-ProtonId
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $items = [Collections.Generic.List[object]]::new()
-$stats = [ordered]@{ logins = 0; notes = 0; passkeys = 0; passkeyErrors = 0; itemErrors = 0; skippedTypes = @{}; skippedDeleted = 0; droppedUrls = 0 }
+$stats = [ordered]@{ logins = 0; notes = 0; cards = 0; identities = 0; sshKeys = 0; history = 0; passkeys = 0; passkeyErrors = 0; itemErrors = 0; skippedTypes = @{}; skippedDeleted = 0; droppedUrls = 0 }
 
 $typeNames = @{ '1' = 'login'; '2' = 'note'; '3' = 'card'; '4' = 'identity'; '5' = 'SSH key' }
 
 foreach ($bi in @($bw.items)) {
-  $name = [string]$bi.name
+  $name = "item #$($items.Count + $stats.itemErrors + 1)"
+  $extra = @(Convert-Fields (Get-Prop $bi 'fields'))
+  $apps = @()
   try {
   if (Get-Prop $bi 'deletedDate') {
     $stats.skippedDeleted++
@@ -273,18 +281,600 @@ foreach ($bi in @($bw.items)) {
         $stats.passkeys++
         # Converted, but these cases were never verified against a real Proton import.
         if ($c.counter -and [uint32]$c.counter -gt 0) {
-          Add-ConversionWarning $name "passkey $($c.rpId) has counter = $($c.counter): untested case, check that signing in to the site works."
+          Add-ConversionWarning $name "passkey has counter = $($c.counter): untested case, check that signing in to the site works."
         }
       } catch {
         $stats.passkeyErrors++
-        Add-ConversionWarning $name "PASSKEY NOT CONVERTED ($($c.rpId)): $($_.Exception.Message). Keep it in Bitwarden."
+        Add-ConversionWarning $name "PASSKEY NOT CONVERTED : conversion error. Keep it in Bitwarden."
       }
     }
     $urls = @()
     foreach ($u in @(Get-Prop $login 'uris' | Where-Object { $_ })) {
       $url = Convert-Url $u.uri
       if ($url) { if ($urls -notcontains $url) { $urls += $url } }
-      elseif ($u.uri) { $stats.droppedUrls++; Add-ConversionWarning $name "non-web URL dropped: $($u.uri)" }
+      elseif ($u.uri) {
+        if ($ExperimentalAndroid -and $u.uri -match '^androidapp://([a-zA-Z0-9_.]+)
+    }
+    $username = [string](Get-Prop $login 'username')
+    $isEmail = $username -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    $totp = [string](Get-Prop $login 'totp')
+    if ($totp -and $totp -notmatch '^[a-zA-Z]+://') {
+      Add-ConversionWarning $name 'raw TOTP secret converted with default settings (SHA1, 6 digits, 30 s): check that the codes match.'
+    } elseif ($totp -and $totp -notmatch '^otpauth://') {
+      Add-ConversionWarning $name "TOTP in '$($totp.Split(':')[0])://' format copied as-is: Proton may not support it."
+    }
+    $type = 'login'
+    $content = [ordered]@{
+      itemEmail    = $(if ($isEmail) { $username } else { '' })
+      password     = [string](Get-Prop $login 'password')
+      totpUri      = Convert-Totp $totp $(if ($username) { "$($bi.name):$username" } else { $bi.name })
+      passkeys     = $passkeys
+      itemUsername = $(if ($isEmail) { '' } else { $username })
+      autofillUrls = @($urls | ForEach-Object { [ordered]@{ url = $_; mode = 0 } })
+      urls         = $urls
+    }
+    $stats.logins++
+  } elseif ($bi.type -eq 2 -and -not $PasskeysOnly) {
+    $type = 'note'
+    $content = [ordered]@{}
+    $stats.notes++
+  } elseif ($bi.type -eq 3 -and -not $PasskeysOnly) {
+    $type = 'creditCard'
+    $c = $bi.card
+    $expiry = ''
+    if ($c.expYear -match '^\d{4}
+      $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
+      $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
+      Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
+    }
+    continue
+  }
+
+  foreach ($f in @(Get-Prop $bi 'fields' | Where-Object { $_ -and $_.type -eq 3 })) {
+    $linked = Get-Prop $f 'linkedId'
+    if ($linked -eq 100) { $extra += New-Extra $f.name ([string](Get-Prop $login 'username')) }
+    elseif ($linked -eq 101) { $extra += New-Extra $f.name ([string](Get-Prop $login 'password')) 'hidden' }
+    else { $extra += New-Extra 'Unresolved linked field' ("{0}: {1}" -f $f.name,$linked); Add-ConversionWarning $name 'linked field requires manual review' }
+  }
+  if (-not $SkipPasswordHistory) {
+    foreach ($h in @(Get-Prop $bi 'passwordHistory' | Where-Object { $_ })) {
+      $extra += New-Extra ("Previous password - " + [string]$h.lastUsedDate) ([string]$h.password) 'hidden'
+      $stats.history++
+    }
+  }
+  $folder = @($bw.folders | Where-Object { $_.id -eq $bi.folderId -and $_.id })
+  if ($folder.Count -eq 1) { $extra += New-Extra 'Original Bitwarden folder' $folder[0].name }
+  if (@(Get-Prop $bi 'attachments' | Where-Object { $_ }).Count) { Add-ConversionWarning $name 'attachments not included; migrate separately' }
+
+  $items.Add([ordered]@{
+    itemId               = New-ProtonId
+    shareId              = $shareId
+    folderId             = $null
+    data                 = [ordered]@{
+      metadata         = [ordered]@{
+        name     = [string]$bi.name
+        note     = [string](Get-Prop $bi 'notes')
+        itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
+      }
+      extraFields      = $extra
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = $apps } }
+      type             = $type
+      content          = $content
+    }
+    state                = 1
+    aliasEmail           = $null
+    contentFormatVersion = 8
+    createTime           = $created
+    modifyTime           = $modified
+    pinned               = [bool](Get-Prop $bi 'favorite')
+    shareCount           = 0
+    files                = @()
+  })
+  } catch {
+    $stats.itemErrors++
+    Add-ConversionWarning $name "ITEM NOT CONVERTED: $($_.Exception.Message). Keep it in Bitwarden."
+  }
+}
+
+$export = [ordered]@{
+  version = '1.42.0'
+  userId  = ''
+  vaults  = [ordered]@{
+    $shareId = [ordered]@{
+      name        = $VaultName
+      description = 'Imported from Bitwarden'
+      display     = [ordered]@{ color = 0; icon = 0 }
+      folders     = @()
+      items       = $items.ToArray()
+    }
+  }
+}
+
+$json = $export | ConvertTo-Json -Depth 32 -Compress
+Write-Host "Cards: $($stats.cards) Identities: $($stats.identities) SSH keys: $($stats.sshKeys) Historical passwords: $($stats.history)"
+if ($DryRun) { Write-Host ($stats | ConvertTo-Json -Depth 4); if ($stats.itemErrors -or $stats.passkeyErrors) { exit 2 }; return }
+if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath }
+$zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+  $writer = [IO.StreamWriter]::new($zip.CreateEntry('Proton Pass/data.json').Open(), [Text.UTF8Encoding]::new($false))
+  try { $writer.Write($json) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+
+Write-Host ''
+Write-Host "Written: $OutputPath"
+Write-Host "Logins: $($stats.logins)  Notes: $($stats.notes)  Passkeys converted: $($stats.passkeys)  Passkeys failed: $($stats.passkeyErrors)"
+if ($stats.droppedUrls) { Write-Host "Non-web URLs dropped: $($stats.droppedUrls)" }
+if ($stats.skippedDeleted) { Write-Host "Trashed items skipped: $($stats.skippedDeleted)" }
+if ($stats.skippedTypes.Count) {
+  Write-Host ('Not converted: ' + (($stats.skippedTypes.GetEnumerator() | ForEach-Object { "$($_.Value) x $(if ($typeNames[$_.Key]) { $typeNames[$_.Key] } else { "type $($_.Key)" })" }) -join ', '))
+}
+
+Write-Host ''
+if ($script:Warnings.Count) {
+  Write-Host "=== SUMMARY: $($script:Warnings.Count) warning(s) ===" -ForegroundColor Yellow
+  foreach ($w in $script:Warnings) { Write-Host "  - $w" -ForegroundColor Yellow }
+} else {
+  Write-Host '=== No warnings: everything was converted ===' -ForegroundColor Green
+}
+if ($stats.passkeyErrors) {
+  Write-Host "WARNING: $($stats.passkeyErrors) passkey(s) were NOT converted. Do not delete them from Bitwarden." -ForegroundColor Red
+}
+if ($stats.itemErrors) {
+  Write-Host "WARNING: $($stats.itemErrors) item(s) were NOT converted (see 'ITEM NOT CONVERTED' above)." -ForegroundColor Red
+}
+Write-Host ''
+Write-Warning 'The ZIP contains your secrets in plaintext. Delete it (and the Bitwarden JSON) once the import is verified.'
+if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
+) {
+          $apps += @{ packageName = $Matches[1] }
+        }
+        $extra += New-Extra 'Original non-web URI' $u.uri
+        $stats.droppedUrls++
+      }
+      if ($null -ne $u.match) { $extra += New-Extra 'Original URI match rule' ("{0}: {1}" -f $u.uri,$u.match) }
+    }
+    $username = [string](Get-Prop $login 'username')
+    $isEmail = $username -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    $totp = [string](Get-Prop $login 'totp')
+    if ($totp -and $totp -notmatch '^[a-zA-Z]+://') {
+      Add-ConversionWarning $name 'raw TOTP secret converted with default settings (SHA1, 6 digits, 30 s): check that the codes match.'
+    } elseif ($totp -and $totp -notmatch '^otpauth://') {
+      Add-ConversionWarning $name "TOTP in '$($totp.Split(':')[0])://' format copied as-is: Proton may not support it."
+    }
+    $type = 'login'
+    $content = [ordered]@{
+      itemEmail    = $(if ($isEmail) { $username } else { '' })
+      password     = [string](Get-Prop $login 'password')
+      totpUri      = Convert-Totp $totp $(if ($username) { "$($bi.name):$username" } else { $bi.name })
+      passkeys     = $passkeys
+      itemUsername = $(if ($isEmail) { '' } else { $username })
+      autofillUrls = @($urls | ForEach-Object { [ordered]@{ url = $_; mode = 0 } })
+      urls         = $urls
+    }
+    $stats.logins++
+  } elseif ($bi.type -eq 2 -and -not $PasskeysOnly) {
+    $type = 'note'
+    $content = [ordered]@{}
+    $stats.notes++
+  } else {
+    if (-not $PasskeysOnly) {
+      $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
+      $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
+      Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
+    }
+    continue
+  }
+
+  foreach ($f in @(Get-Prop $bi 'fields' | Where-Object { $_ -and $_.type -eq 3 })) {
+    Add-ConversionWarning $name "linked field '$($f.name)' dropped (not supported by Proton)."
+  }
+
+  $items.Add([ordered]@{
+    itemId               = New-ProtonId
+    shareId              = $shareId
+    folderId             = $null
+    data                 = [ordered]@{
+      metadata         = [ordered]@{
+        name     = [string]$bi.name
+        note     = [string](Get-Prop $bi 'notes')
+        itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
+      }
+      extraFields      = Convert-Fields (Get-Prop $bi 'fields')
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = @() } }
+      type             = $type
+      content          = $content
+    }
+    state                = 1
+    aliasEmail           = $null
+    contentFormatVersion = 8
+    createTime           = $created
+    modifyTime           = $modified
+    pinned               = [bool](Get-Prop $bi 'favorite')
+    shareCount           = 0
+    files                = @()
+  })
+  } catch {
+    $stats.itemErrors++
+    Add-ConversionWarning $name "ITEM NOT CONVERTED: $($_.Exception.Message). Keep it in Bitwarden."
+  }
+}
+
+$export = [ordered]@{
+  version = '1.42.0'
+  userId  = ''
+  vaults  = [ordered]@{
+    $shareId = [ordered]@{
+      name        = $VaultName
+      description = 'Imported from Bitwarden'
+      display     = [ordered]@{ color = 0; icon = 0 }
+      folders     = @()
+      items       = $items.ToArray()
+    }
+  }
+}
+
+$json = $export | ConvertTo-Json -Depth 32 -Compress
+$zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+  $writer = [IO.StreamWriter]::new($zip.CreateEntry('Proton Pass/data.json').Open(), [Text.UTF8Encoding]::new($false))
+  try { $writer.Write($json) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+
+Write-Host ''
+Write-Host "Written: $OutputPath"
+Write-Host "Logins: $($stats.logins)  Notes: $($stats.notes)  Passkeys converted: $($stats.passkeys)  Passkeys failed: $($stats.passkeyErrors)"
+if ($stats.droppedUrls) { Write-Host "Non-web URLs dropped: $($stats.droppedUrls)" }
+if ($stats.skippedDeleted) { Write-Host "Trashed items skipped: $($stats.skippedDeleted)" }
+if ($stats.skippedTypes.Count) {
+  Write-Host ('Not converted: ' + (($stats.skippedTypes.GetEnumerator() | ForEach-Object { "$($_.Value) x $(if ($typeNames[$_.Key]) { $typeNames[$_.Key] } else { "type $($_.Key)" })" }) -join ', '))
+}
+
+Write-Host ''
+if ($script:Warnings.Count) {
+  Write-Host "=== SUMMARY: $($script:Warnings.Count) warning(s) ===" -ForegroundColor Yellow
+  foreach ($w in $script:Warnings) { Write-Host "  - $w" -ForegroundColor Yellow }
+} else {
+  Write-Host '=== No warnings: everything was converted ===' -ForegroundColor Green
+}
+if ($stats.passkeyErrors) {
+  Write-Host "WARNING: $($stats.passkeyErrors) passkey(s) were NOT converted. Do not delete them from Bitwarden." -ForegroundColor Red
+}
+if ($stats.itemErrors) {
+  Write-Host "WARNING: $($stats.itemErrors) item(s) were NOT converted (see 'ITEM NOT CONVERTED' above)." -ForegroundColor Red
+}
+Write-Host ''
+Write-Warning 'The ZIP contains your secrets in plaintext. Delete it (and the Bitwarden JSON) once the import is verified.'
+if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
+ -and $c.expMonth -match '^\d{1,2}
+      $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
+      $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
+      Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
+    }
+    continue
+  }
+
+  foreach ($f in @(Get-Prop $bi 'fields' | Where-Object { $_ -and $_.type -eq 3 })) {
+    Add-ConversionWarning $name "linked field '$($f.name)' dropped (not supported by Proton)."
+  }
+
+  $items.Add([ordered]@{
+    itemId               = New-ProtonId
+    shareId              = $shareId
+    folderId             = $null
+    data                 = [ordered]@{
+      metadata         = [ordered]@{
+        name     = [string]$bi.name
+        note     = [string](Get-Prop $bi 'notes')
+        itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
+      }
+      extraFields      = Convert-Fields (Get-Prop $bi 'fields')
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = @() } }
+      type             = $type
+      content          = $content
+    }
+    state                = 1
+    aliasEmail           = $null
+    contentFormatVersion = 8
+    createTime           = $created
+    modifyTime           = $modified
+    pinned               = [bool](Get-Prop $bi 'favorite')
+    shareCount           = 0
+    files                = @()
+  })
+  } catch {
+    $stats.itemErrors++
+    Add-ConversionWarning $name "ITEM NOT CONVERTED: $($_.Exception.Message). Keep it in Bitwarden."
+  }
+}
+
+$export = [ordered]@{
+  version = '1.42.0'
+  userId  = ''
+  vaults  = [ordered]@{
+    $shareId = [ordered]@{
+      name        = $VaultName
+      description = 'Imported from Bitwarden'
+      display     = [ordered]@{ color = 0; icon = 0 }
+      folders     = @()
+      items       = $items.ToArray()
+    }
+  }
+}
+
+$json = $export | ConvertTo-Json -Depth 32 -Compress
+$zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+  $writer = [IO.StreamWriter]::new($zip.CreateEntry('Proton Pass/data.json').Open(), [Text.UTF8Encoding]::new($false))
+  try { $writer.Write($json) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+
+Write-Host ''
+Write-Host "Written: $OutputPath"
+Write-Host "Logins: $($stats.logins)  Notes: $($stats.notes)  Passkeys converted: $($stats.passkeys)  Passkeys failed: $($stats.passkeyErrors)"
+if ($stats.droppedUrls) { Write-Host "Non-web URLs dropped: $($stats.droppedUrls)" }
+if ($stats.skippedDeleted) { Write-Host "Trashed items skipped: $($stats.skippedDeleted)" }
+if ($stats.skippedTypes.Count) {
+  Write-Host ('Not converted: ' + (($stats.skippedTypes.GetEnumerator() | ForEach-Object { "$($_.Value) x $(if ($typeNames[$_.Key]) { $typeNames[$_.Key] } else { "type $($_.Key)" })" }) -join ', '))
+}
+
+Write-Host ''
+if ($script:Warnings.Count) {
+  Write-Host "=== SUMMARY: $($script:Warnings.Count) warning(s) ===" -ForegroundColor Yellow
+  foreach ($w in $script:Warnings) { Write-Host "  - $w" -ForegroundColor Yellow }
+} else {
+  Write-Host '=== No warnings: everything was converted ===' -ForegroundColor Green
+}
+if ($stats.passkeyErrors) {
+  Write-Host "WARNING: $($stats.passkeyErrors) passkey(s) were NOT converted. Do not delete them from Bitwarden." -ForegroundColor Red
+}
+if ($stats.itemErrors) {
+  Write-Host "WARNING: $($stats.itemErrors) item(s) were NOT converted (see 'ITEM NOT CONVERTED' above)." -ForegroundColor Red
+}
+Write-Host ''
+Write-Warning 'The ZIP contains your secrets in plaintext. Delete it (and the Bitwarden JSON) once the import is verified.'
+if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
+) {
+          $apps += @{ packageName = $Matches[1] }
+        }
+        $extra += New-Extra 'Original non-web URI' $u.uri
+        $stats.droppedUrls++
+      }
+      if ($null -ne $u.match) { $extra += New-Extra 'Original URI match rule' ("{0}: {1}" -f $u.uri,$u.match) }
+    }
+    $username = [string](Get-Prop $login 'username')
+    $isEmail = $username -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    $totp = [string](Get-Prop $login 'totp')
+    if ($totp -and $totp -notmatch '^[a-zA-Z]+://') {
+      Add-ConversionWarning $name 'raw TOTP secret converted with default settings (SHA1, 6 digits, 30 s): check that the codes match.'
+    } elseif ($totp -and $totp -notmatch '^otpauth://') {
+      Add-ConversionWarning $name "TOTP in '$($totp.Split(':')[0])://' format copied as-is: Proton may not support it."
+    }
+    $type = 'login'
+    $content = [ordered]@{
+      itemEmail    = $(if ($isEmail) { $username } else { '' })
+      password     = [string](Get-Prop $login 'password')
+      totpUri      = Convert-Totp $totp $(if ($username) { "$($bi.name):$username" } else { $bi.name })
+      passkeys     = $passkeys
+      itemUsername = $(if ($isEmail) { '' } else { $username })
+      autofillUrls = @($urls | ForEach-Object { [ordered]@{ url = $_; mode = 0 } })
+      urls         = $urls
+    }
+    $stats.logins++
+  } elseif ($bi.type -eq 2 -and -not $PasskeysOnly) {
+    $type = 'note'
+    $content = [ordered]@{}
+    $stats.notes++
+  } else {
+    if (-not $PasskeysOnly) {
+      $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
+      $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
+      Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
+    }
+    continue
+  }
+
+  foreach ($f in @(Get-Prop $bi 'fields' | Where-Object { $_ -and $_.type -eq 3 })) {
+    Add-ConversionWarning $name "linked field '$($f.name)' dropped (not supported by Proton)."
+  }
+
+  $items.Add([ordered]@{
+    itemId               = New-ProtonId
+    shareId              = $shareId
+    folderId             = $null
+    data                 = [ordered]@{
+      metadata         = [ordered]@{
+        name     = [string]$bi.name
+        note     = [string](Get-Prop $bi 'notes')
+        itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
+      }
+      extraFields      = Convert-Fields (Get-Prop $bi 'fields')
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = @() } }
+      type             = $type
+      content          = $content
+    }
+    state                = 1
+    aliasEmail           = $null
+    contentFormatVersion = 8
+    createTime           = $created
+    modifyTime           = $modified
+    pinned               = [bool](Get-Prop $bi 'favorite')
+    shareCount           = 0
+    files                = @()
+  })
+  } catch {
+    $stats.itemErrors++
+    Add-ConversionWarning $name "ITEM NOT CONVERTED: $($_.Exception.Message). Keep it in Bitwarden."
+  }
+}
+
+$export = [ordered]@{
+  version = '1.42.0'
+  userId  = ''
+  vaults  = [ordered]@{
+    $shareId = [ordered]@{
+      name        = $VaultName
+      description = 'Imported from Bitwarden'
+      display     = [ordered]@{ color = 0; icon = 0 }
+      folders     = @()
+      items       = $items.ToArray()
+    }
+  }
+}
+
+$json = $export | ConvertTo-Json -Depth 32 -Compress
+$zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+  $writer = [IO.StreamWriter]::new($zip.CreateEntry('Proton Pass/data.json').Open(), [Text.UTF8Encoding]::new($false))
+  try { $writer.Write($json) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+
+Write-Host ''
+Write-Host "Written: $OutputPath"
+Write-Host "Logins: $($stats.logins)  Notes: $($stats.notes)  Passkeys converted: $($stats.passkeys)  Passkeys failed: $($stats.passkeyErrors)"
+if ($stats.droppedUrls) { Write-Host "Non-web URLs dropped: $($stats.droppedUrls)" }
+if ($stats.skippedDeleted) { Write-Host "Trashed items skipped: $($stats.skippedDeleted)" }
+if ($stats.skippedTypes.Count) {
+  Write-Host ('Not converted: ' + (($stats.skippedTypes.GetEnumerator() | ForEach-Object { "$($_.Value) x $(if ($typeNames[$_.Key]) { $typeNames[$_.Key] } else { "type $($_.Key)" })" }) -join ', '))
+}
+
+Write-Host ''
+if ($script:Warnings.Count) {
+  Write-Host "=== SUMMARY: $($script:Warnings.Count) warning(s) ===" -ForegroundColor Yellow
+  foreach ($w in $script:Warnings) { Write-Host "  - $w" -ForegroundColor Yellow }
+} else {
+  Write-Host '=== No warnings: everything was converted ===' -ForegroundColor Green
+}
+if ($stats.passkeyErrors) {
+  Write-Host "WARNING: $($stats.passkeyErrors) passkey(s) were NOT converted. Do not delete them from Bitwarden." -ForegroundColor Red
+}
+if ($stats.itemErrors) {
+  Write-Host "WARNING: $($stats.itemErrors) item(s) were NOT converted (see 'ITEM NOT CONVERTED' above)." -ForegroundColor Red
+}
+Write-Host ''
+Write-Warning 'The ZIP contains your secrets in plaintext. Delete it (and the Bitwarden JSON) once the import is verified.'
+if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
+ -and [int]$c.expMonth -in 1..12) {
+      $expiry = '{0}-{1:00}' -f $c.expYear,[int]$c.expMonth
+    } elseif ($c.expYear -or $c.expMonth) {
+      $extra += New-Extra 'Original expiration' ("{0}/{1}" -f $c.expMonth,$c.expYear)
+    }
+    $content = [ordered]@{cardholderName=[string]$c.cardholderName;cardType=0;number=[string]$c.number;verificationNumber=[string]$c.code;expirationDate=$expiry;pin=''}
+    if ($c.brand) { $extra += New-Extra 'Original card brand' $c.brand }
+    $stats.cards++
+  } elseif ($bi.type -eq 4 -and -not $PasskeysOnly) {
+    $type = 'identity'
+    $i = $bi.identity
+    $content = [ordered]@{}
+    foreach ($k in ('fullName email phoneNumber firstName middleName lastName birthdate gender organization streetAddress zipOrPostalCode city stateOrProvince countryOrRegion floor county socialSecurityNumber passportNumber licenseNumber website xHandle secondPhoneNumber linkedin reddit facebook yahoo instagram company jobTitle personalWebsite workPhoneNumber workEmail' -split ' ')) { $content[$k] = '' }
+    foreach ($k in ('extraPersonalDetails extraAddressDetails extraContactDetails extraWorkDetails extraSections' -split ' ')) { $content[$k] = @() }
+    $map = @{email='email';phone='phoneNumber';firstName='firstName';middleName='middleName';lastName='lastName';postalCode='zipOrPostalCode';city='city';state='stateOrProvince';country='countryOrRegion';ssn='socialSecurityNumber';passportNumber='passportNumber';licenseNumber='licenseNumber';company='company'}
+    foreach ($k in $map.Keys) { $content[$map[$k]] = [string](Get-Prop $i $k) }
+    $content.fullName = (@($i.firstName,$i.middleName,$i.lastName) | Where-Object { $_ }) -join ' '
+    $content.streetAddress = (@($i.address1,$i.address2,$i.address3) | Where-Object { $_ }) -join "`n"
+    foreach ($k in @('title','username')) { if (Get-Prop $i $k) { $extra += New-Extra "Original identity $k" (Get-Prop $i $k) } }
+    $stats.identities++
+  } elseif ($bi.type -eq 5 -and -not $PasskeysOnly) {
+    $type = 'sshKey'
+    $k = $bi.sshKey
+    $content = [ordered]@{privateKey=[string]$k.privateKey;publicKey=[string]$k.publicKey;sections=@()}
+    if ($k.keyFingerprint) { $extra += New-Extra 'Original fingerprint' $k.keyFingerprint }
+    $stats.sshKeys++
+  } else {
+    if (-not $PasskeysOnly) {
+      $stats.skippedTypes[[string]$bi.type] = 1 + [int]$stats.skippedTypes[[string]$bi.type]
+      $label = if ($typeNames[[string]$bi.type]) { $typeNames[[string]$bi.type] } else { "type $($bi.type)" }
+      Add-ConversionWarning $name "$label not converted: import it another way (Proton's built-in Bitwarden importer or by hand)."
+    }
+    continue
+  }
+
+  foreach ($f in @(Get-Prop $bi 'fields' | Where-Object { $_ -and $_.type -eq 3 })) {
+    Add-ConversionWarning $name "linked field '$($f.name)' dropped (not supported by Proton)."
+  }
+
+  $items.Add([ordered]@{
+    itemId               = New-ProtonId
+    shareId              = $shareId
+    folderId             = $null
+    data                 = [ordered]@{
+      metadata         = [ordered]@{
+        name     = [string]$bi.name
+        note     = [string](Get-Prop $bi 'notes')
+        itemUuid = -join ([Security.Cryptography.RandomNumberGenerator]::GetBytes(4) | ForEach-Object { $_.ToString('x2') })
+      }
+      extraFields      = Convert-Fields (Get-Prop $bi 'fields')
+      platformSpecific = [ordered]@{ android = [ordered]@{ allowedApps = @() } }
+      type             = $type
+      content          = $content
+    }
+    state                = 1
+    aliasEmail           = $null
+    contentFormatVersion = 8
+    createTime           = $created
+    modifyTime           = $modified
+    pinned               = [bool](Get-Prop $bi 'favorite')
+    shareCount           = 0
+    files                = @()
+  })
+  } catch {
+    $stats.itemErrors++
+    Add-ConversionWarning $name "ITEM NOT CONVERTED: $($_.Exception.Message). Keep it in Bitwarden."
+  }
+}
+
+$export = [ordered]@{
+  version = '1.42.0'
+  userId  = ''
+  vaults  = [ordered]@{
+    $shareId = [ordered]@{
+      name        = $VaultName
+      description = 'Imported from Bitwarden'
+      display     = [ordered]@{ color = 0; icon = 0 }
+      folders     = @()
+      items       = $items.ToArray()
+    }
+  }
+}
+
+$json = $export | ConvertTo-Json -Depth 32 -Compress
+$zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+  $writer = [IO.StreamWriter]::new($zip.CreateEntry('Proton Pass/data.json').Open(), [Text.UTF8Encoding]::new($false))
+  try { $writer.Write($json) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+
+Write-Host ''
+Write-Host "Written: $OutputPath"
+Write-Host "Logins: $($stats.logins)  Notes: $($stats.notes)  Passkeys converted: $($stats.passkeys)  Passkeys failed: $($stats.passkeyErrors)"
+if ($stats.droppedUrls) { Write-Host "Non-web URLs dropped: $($stats.droppedUrls)" }
+if ($stats.skippedDeleted) { Write-Host "Trashed items skipped: $($stats.skippedDeleted)" }
+if ($stats.skippedTypes.Count) {
+  Write-Host ('Not converted: ' + (($stats.skippedTypes.GetEnumerator() | ForEach-Object { "$($_.Value) x $(if ($typeNames[$_.Key]) { $typeNames[$_.Key] } else { "type $($_.Key)" })" }) -join ', '))
+}
+
+Write-Host ''
+if ($script:Warnings.Count) {
+  Write-Host "=== SUMMARY: $($script:Warnings.Count) warning(s) ===" -ForegroundColor Yellow
+  foreach ($w in $script:Warnings) { Write-Host "  - $w" -ForegroundColor Yellow }
+} else {
+  Write-Host '=== No warnings: everything was converted ===' -ForegroundColor Green
+}
+if ($stats.passkeyErrors) {
+  Write-Host "WARNING: $($stats.passkeyErrors) passkey(s) were NOT converted. Do not delete them from Bitwarden." -ForegroundColor Red
+}
+if ($stats.itemErrors) {
+  Write-Host "WARNING: $($stats.itemErrors) item(s) were NOT converted (see 'ITEM NOT CONVERTED' above)." -ForegroundColor Red
+}
+Write-Host ''
+Write-Warning 'The ZIP contains your secrets in plaintext. Delete it (and the Bitwarden JSON) once the import is verified.'
+if ($stats.passkeyErrors -or $stats.itemErrors) { exit 2 }
+) {
+          $apps += @{ packageName = $Matches[1] }
+        }
+        $extra += New-Extra 'Original non-web URI' $u.uri
+        $stats.droppedUrls++
+      }
+      if ($null -ne $u.match) { $extra += New-Extra 'Original URI match rule' ("{0}: {1}" -f $u.uri,$u.match) }
     }
     $username = [string](Get-Prop $login 'username')
     $isEmail = $username -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
